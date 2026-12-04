@@ -2,29 +2,31 @@
 
 set -e
 
-lambdapi='dune exec -- lambdapi check'
-TIMEFORMAT="%Es"
+dir=/tmp/test_load
+rm -rf $dir
+mkdir -p $dir/tests/OK
 
-out=/tmp/lambdapi.output
+cp tests/OK/*.lp $dir/tests/OK
+cp resources/Makefile tests/lambdapi.pkg $dir/tests
 
-ok_tests() {
-    for f in 'tests/OK/a b/escape file.lp' tests/OK/*.lp tests/OK/*.dk
-    do
-        case $f in
-            tests/OK/why3*.lp);; #FIXME
-            *)
-                echo lambdapi check $options $f ...
-                $lambdapi "$f" > $out 2>&1 || (cat $out; exit 1)
-        esac
-    done
-}
+# excluded files
+cd $dir/tests/OK
+rm -f why3.lp # because it requires why3
+rm -f perf_rw_engine.lp # because it takes too long
+rm -f escape_path.lp req.file.with.dot.lp require_symbol.lp # because of irregular names
 
-rm -f 'tests/OK/a b/escape file.lpo' tests/OK/*.lpo
+cd $dir/tests
+cat >> Makefile <<'__END__'
+.PHONY: load
+load: $(LPO:%.lpo=%.load)
+
+%.load: %.lpo
+	@echo lambdapi load $< ...
+	@lambdapi check -v 0 -w $<
+__END__
 
 echo "############ compile tests/OK files ############"
-options='-c -w'
-time ok_tests
+time make LP_OPTIONS='-c -v 0 -w'
 
 echo "############ load tests/OK files ############"
-options='-w'
-time ok_tests
+time make load LP_OPTIONS='-c -v 0 -w'

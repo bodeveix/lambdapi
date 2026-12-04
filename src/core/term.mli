@@ -280,8 +280,9 @@ val new_var_ind : string -> int -> var
     base name is not unique: two distinct variables may have the same name. *)
 val base_name : var -> string
 
-(** [uniq_name x] returns a string uniquely identifying the variable [x]. *)
-val uniq_name : var -> string
+(** [var_id x] returns a non-negative integer uniquely identifying the
+    variable [x]. *)
+val var_id : var -> int
 
 (** Sets and maps of term variables. *)
 module Var : Map.OrderedType with type t = var
@@ -327,7 +328,8 @@ val get_args : term -> term * term list
     of the list of arguments. *)
 val get_args_len : term -> term * term list * int
 
-(** Total orders terms. *)
+(** Total order on terms. /!\ The comparison of two alpha-equivalent terms may
+    be <> 0. For testing alpha-equivalence, use LibTerm.eq_alpha. *)
 val cmp : term cmp
 
 (** Construction functions of the private type term. They ensure some
@@ -460,9 +462,12 @@ val lhs : sym_rule -> term
 val rhs : sym_rule -> term
 
 (** Basic printing function (for debug). *)
+val qsym : sym pp
+
 module Raw : sig
   val var : var pp
   val sym : sym pp
   val term : term pp
+  val sym_rule : sym_rule pp
   val ctxt : ctxt pp
 end

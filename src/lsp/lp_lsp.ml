@@ -10,7 +10,7 @@
 (* Status: Very Experimental                                            *)
 (************************************************************************)
 
-open Lplib open Extra
+open Lplib
 open Common
 open Core
 
@@ -24,8 +24,6 @@ let   list_field name dict = U.to_list   List.(assoc name dict)
 let string_field name dict = U.to_string List.(assoc name dict)
 
 (* Conditionals *)
-let oint_field  name dict =
-  Option.map_default U.to_int 0 List.(assoc_opt name dict)
 let odict_field name dict =
   Option.get [] U.(to_option to_assoc
                       (Option.get `Null List.(assoc_opt name dict)))
@@ -33,8 +31,36 @@ let odict_field name dict =
 module LIO = Lsp_io
 module LSP = Lsp_base
 
+(* Walks a nested path of keys in a json; returns the corresponding value
+   or [None] if any segment is missing / has the wrong shape. *)
+let json_value_by_path (json : J.t) (path : string list) : J.t option =
+  List.fold_left
+    (fun json key ->
+       match json with
+       | Some (`Assoc fields) -> List.assoc_opt key fields
+       | _ -> None)
+    (Some json) path
+
+(* set to true if the client understands hierarchical [DocumentSymbol[]]
+   responses [textDocument.documentSymbol.hierarchicalDocumentSymbolSupport].
+   false elsewhere*)
+let hierarchical_document_symbol_support = ref false
+
 (* Request Handling: The client expects a reply *)
-let do_initialize ofmt ~id _params =
+let do_initialize ofmt ~id params =
+  (* Read clientCapabilities for features we gate on client support. *)
+  let client_caps =
+    Option.get `Null (List.assoc_opt "capabilities" params) in
+  let is_capability_supported capability_path =
+    match json_value_by_path client_caps capability_path with
+    | Some (`Bool b) -> b
+    | _ -> false
+  in
+
+  hierarchical_document_symbol_support :=
+    is_capability_supported
+      ["textDocument"; "documentSymbol";
+       "hierarchicalDocumentSymbolSupport"];
   let msg = LSP.mk_reply ~id ~result:(
       `Assoc ["capabilities",
        `Assoc [
@@ -59,28 +85,12 @@ let do_check_text ofmt ~doc =
     try
       Lp_doc.check_text ~doc
     with Common.Error.Fatal(_pos, msg, err_desc) ->
-      let loc : Pos.pos =
-        {
-          fname = Some(doc.uri);
-          start_line = 0;
-          start_col  = 0;
-          start_offset  = 0;
-          end_line = 0;
-          end_col = 0;
-          end_offset  = 0;
-        } in
-      (doc, Lp_doc.mk_error ~doc loc (msg ^ "\n" ^ err_desc))
+      (doc, Lp_doc.mk_error ~doc (Pos.file_start doc.uri)
+              (msg ^ "\n" ^ err_desc))
   in
   Hashtbl.replace doc_table doc.uri doc;
   Hashtbl.replace completed_table doc.uri doc;
   LIO.send_json ofmt @@ diags
-
-let do_change ofmt ~doc change =
-  let open Lp_doc in
-  LIO.log_error "checking file"
-    (doc.uri ^ " / version: " ^ (string_of_int doc.version));
-  let doc = { doc with text = string_field "text" change; } in
-  do_check_text ofmt ~doc
 
 let do_open ofmt params =
   let document = dict_field "textDocument" params in
@@ -104,9 +114,18 @@ let do_change ofmt params =
     string_field "uri" document,
     int_field "version" document in
   let changes = List.map U.to_assoc @@ list_field "contentChanges" params in
+  LIO.log_error "checking file"
+    (uri ^ " / version: " ^ (string_of_int version));
   let doc = Hashtbl.find doc_table uri in
   let doc = { doc with Lp_doc.version; } in
-  List.iter (do_change ofmt ~doc) changes
+  (* With full-document sync each change carries the whole new text;
+     the fold applies them all, then a single re-check runs. *)
+  let doc =
+    List.fold_left
+      (fun (doc : Lp_doc.t) change ->
+        { doc with text = string_field "text" change })
+      doc changes in
+  do_check_text ofmt ~doc
 
 let do_close _ofmt params =
   let document = dict_field "textDocument" params in
@@ -131,24 +150,72 @@ let mk_syminfo file (name, _path, kind, pos) : J.t =
                   ]
   ]
 
+(* [file] is a plain filesystem path (as produced by
+   [Library.file_of_path]), never a URI. *)
 let mk_definfo file pos =
   `Assoc [
-      "uri", `String file
+      "uri", `String ("file://" ^ file)
     ; "range", LSP.mk_range pos
         ]
 
-let kind_of_type tm =
-  let open Term in
-  let open Timed in
-  let is_undef =
-    Option.is_None !(tm.sym_def) && List.length !(tm.sym_rules) = 0 in
-  match !(tm.sym_type) with
-  | Vari _ ->
-    13                         (* Variable *)
-  | Type | Kind | Symb _ | _ when is_undef ->
-    14                         (* Constant *)
-  | _ ->
-    12                         (* Function *)
+(* No LSP SymbolKind matches lambdapi's notions axiom, constructor,
+   definable symbol, theorem, … so we do not classify these. Symbols
+   are reported as Functions and inductives are reported as Enums with
+   constructors as EnumMembers *)
+let function_symbolkind   = 12                           (* Function *)
+let enum_symbolkind       = 10                               (* Enum *)
+let enumMember_symbolkind = 22                         (* EnumMember *)
+
+let mk_document_symbol ?(children=[]) ~name ~kind ~range ~selection_range ()
+  : J.t =
+  `Assoc [
+    "name", `String name;
+    "kind", `Int kind;
+    "range", range;
+    "selectionRange", selection_range;
+    "children", `List children;
+  ]
+
+(** Build hierarchical [DocumentSymbol[]] from the parsed AST. Only
+    declarations that introduce user-visible symbols are emitted:
+    [symbol] (Function) and [inductive] (Enum with constructors as
+    EnumMember children). Require/open, rules, builtins, queries,
+    notations, etc. are skipped. *)
+let document_symbols_of_nodes (nodes : Lp_doc.doc_node list) : J.t list =
+  let open Parsing.Syntax in
+  let range_or_fallback (p : Pos.popt) (fallback : J.t) =
+    match p with Some p -> LSP.mk_range p | None -> fallback
+  in
+  (* [nodes] is stored in reverse (head = most recent); restore
+     top-to-bottom order for the outline. *)
+  List.concat_map (fun ({ cmd; _ } : Lp_doc.doc_node) ->
+    match Pure.Command.get_pos cmd with
+    | None -> []
+    | Some cmd_pos ->
+      let cmd_range = LSP.mk_range cmd_pos in
+      match Pure.Command.get_ast_command cmd with
+      | P_symbol s ->
+        let selection_range = range_or_fallback s.p_sym_nam.pos cmd_range in
+        [ mk_document_symbol
+            ~name:s.p_sym_nam.elt ~kind:function_symbolkind
+            ~range:cmd_range ~selection_range () ]
+      | P_inductive (_, _, _, inds) ->
+        List.map (fun (ind : p_inductive) ->
+          let (iname, _, cons) = ind.Pos.elt in
+          let ind_range = range_or_fallback ind.Pos.pos cmd_range in
+          let selection_range = range_or_fallback iname.pos ind_range in
+          let children = List.map (fun (cname, _ctyp) ->
+            let child_range = range_or_fallback cname.Pos.pos ind_range in
+            mk_document_symbol
+              ~name:cname.Pos.elt ~kind:enumMember_symbolkind (* EnumMember *)
+              ~range:child_range ~selection_range:child_range ()
+          ) cons in
+          mk_document_symbol
+            ~name:iname.elt ~kind:enum_symbolkind                (* Enum *)
+            ~range:ind_range ~selection_range ~children ()
+        ) inds
+      | _ -> []
+  ) (List.rev nodes)
 
 let do_symbols ofmt ~id params =
   let file, _, doc = grab_doc params in
@@ -157,20 +224,25 @@ let do_symbols ofmt ~id params =
     let msg = LSP.mk_reply ~id ~result:`Null in
     LIO.send_json ofmt msg
   | Some ss ->
-    let sym = Pure.get_symbols ss in
-    let sym =
-      Extra.StrMap.fold
-        (fun _ s l ->
-          let open Term in
-          (* LIO.log_error "sym"
-          ( s.sym_name ^ " | "
-          ^ Format.asprintf "%a" term !(s.sym_type)); *)
-          Option.map_default
-            (fun p -> mk_syminfo file
-                (s.sym_name, s.sym_path, kind_of_type s, p) :: l) l s.sym_pos)
-        sym [] in
-    let msg = LSP.mk_reply ~id ~result:(`List sym) in
-    LIO.send_json ofmt msg
+    let result =
+      if !hierarchical_document_symbol_support then
+        `List (document_symbols_of_nodes doc.Lp_doc.nodes)
+      else
+        let () = Pure.restore_time ss in
+        let sym = Pure.get_symbols ss in
+        let syms =
+          Extra.StrMap.fold
+            (fun _ s l ->
+              let open Term in
+              Option.map_default
+                (fun p ->
+                  mk_syminfo file
+                    (s.sym_name, s.sym_path, function_symbolkind, p) :: l)
+                l s.sym_pos)
+            sym [] in
+        `List syms
+    in
+    LIO.send_json ofmt (LSP.mk_reply ~id ~result)
 
 
 let get_docTextPosition params =
@@ -228,14 +300,50 @@ let in_range ?loc (line, pos) =
 
 let get_node_at_pos doc line pos =
   let open Lp_doc in
-  List.find_opt (fun { ast; _ } ->
-      let loc = Pure.Command.get_pos ast in
-      let res = in_range ?loc (line,pos) in
-      let ls = Format.asprintf "%B l:%d p:%d / %a"
-                 res line pos Pos.pp loc in
-      LIO.log_error "get_node_at_pos" ("call: "^ls);
-      res
+  List.find_opt (fun { cmd; _ } ->
+      let loc = Pure.Command.get_pos cmd in
+      in_range ?loc (line,pos)
     ) doc.Lp_doc.nodes
+
+(* Returns the byte offset of each Unicode code point in [str],
+   along with the total byte length of the string as a final sentinel.
+   This mapping allows positions expressed in code points to be
+   translated into byte offsets, regardless of the UTF-8 encoding
+   length of individual characters. Being text-based, it also works in
+   regions the checker never reached (mid-edit text, code past
+   a parse error). *)
+let codepoint_offsets (str : string) : int array =
+  let offs = ref [] and i = ref 0 in
+  let n = String.length str in
+  while !i < n do
+    offs := !i :: !offs;
+    i := !i + Uchar.utf_decode_length (String.get_utf_8_uchar str !i)
+  done;
+  Array.of_list (List.rev (n :: !offs))
+
+let token_at_pos (doc : Lp_doc.t) line col : string option =
+  match List.nth_opt (String.split_on_char '\n' doc.Lp_doc.text) line with
+  | None -> None
+  | Some str ->
+    let offs = codepoint_offsets str in
+    let ncp = Array.length offs - 1 in
+    let is_delim k =
+      match str.[offs.(k)] with
+      | ' ' | '\t' | '\r' | '(' | ')' | '[' | ']' | '{' | '}'
+      | ';' | ',' | '"' | '.' | ':' | '@' -> true
+      | _ -> false
+    in
+    if col < 0 then
+      let _ = LIO.log_error
+        "token_at_pos"
+        ("invalid position: " ^ string_of_int col)  in
+      None
+    else if is_delim col || col >= ncp then None
+    else
+      let s = ref col and e = ref col in
+      while !s > 0 && not (is_delim (!s - 1)) do decr s done;
+      while !e + 1 < ncp && not (is_delim (!e + 1)) do incr e done;
+      Some (String.sub str offs.(!s) (offs.(!e + 1) - offs.(!s)))
 
 (** [get_first_error doc] returns the first error inferred from doc.logs *)
 let get_first_error doc =
@@ -272,24 +380,6 @@ let rec get_goals ~doc ~line ~pos =
     | Some (v,_) -> Some v
 
 let get_logs ~doc ~line ~pos : string =
-  (* DEBUG LOG START *)
-  LIO.log_error "get_logs"
-    (Printf.sprintf "%s:%d,%d" doc.Lp_doc.uri line pos);
-  let log_to_str ((sev, log), posopt) =
-    let pos_str =
-      match posopt with
-      | None -> "None"
-      | Some Pos.{start_line; start_col; _} ->
-          Printf.sprintf "(%d, %d)" start_line start_col
-    in
-    let log_str =
-      let len = String.length log in
-      Printf.sprintf "length: %d | %s" len (String.sub log 0 (min 30 len))in
-    Format.asprintf "element(severity:%d): %s -> %s\n " sev pos_str log_str
-  in
-  Lsp_io.log_error "get_logs"
-    (List.fold_left (^) "\n" (List.map log_to_str doc.Lp_doc.logs));
-  (* DEBUG LOG END *)
   let line = line+1 in
   let end_limit =
     match get_first_error doc with
@@ -318,20 +408,15 @@ let do_goals ofmt ~id params =
   let msg = LSP.mk_reply ~id ~result in
   LIO.send_json ofmt msg
 
-let msg_fail hdr msg =
-  LIO.log_error hdr msg;
-  failwith msg
 
-let get_symbol : Range.point ->
-('a * 'b) RangeMap.t -> ('b * Range.t) option
+let get_symbol : Range.point -> 'a RangeMap.t -> ('a * Range.t) option
 = fun pos doc ->
 
   let open RangeMap in
 
   match (find pos doc) with
   | None -> None
-  | Some(interval, (_, token)) -> Some (token, interval)
-
+  | Some(interval, value) -> Some (value, interval)
 
 let do_definition ofmt ~id params =
 
@@ -341,137 +426,110 @@ let do_definition ofmt ~id params =
     let msg = LSP.mk_reply ~id ~result:`Null in
     LIO.send_json ofmt msg
   | Some ss ->
+    Pure.restore_time ss;
     let ln, pos = get_textPosition params in
 
-    (* Lines send by the client start at 0 *)
+    (* Lines sent by the client start at 0 *)
     let pt = Range.make_point (ln + 1) pos in
-    let sym_target =
-      match get_symbol pt doc.map with
-      | None -> "No symbol found"
-      | Some(token, _) -> token
+    (* Ghost symbols (internal symbols used e.g. for unification rules
+       and string literals) have no user-facing definition site one
+       could jump to. *)
+    let definfo_of_sym (s : Term.sym) : J.t =
+      if s.Term.sym_path = Sign.Ghost.path then `Null
+      else
+        let file =
+          Library.(file_of_path s.Term.sym_path ^ lp_src_extension) in
+        let pos = Option.get (Pos.file_start file) s.Term.sym_pos in
+        mk_definfo file pos
     in
-
-    (*Some printing in the log*)
-    LIO.log_error "token map" (RangeMap.to_string snd doc.map);
-    LIO.log_error "do_definition" sym_target;
-
-    let sym = Pure.get_symbols ss in
-    let map_pp : string =
-      Extra.StrMap.bindings sym
-      |> List.map (fun (key, sym) ->
-          Format.asprintf "{%s} / %s: @[%a@]"
-            key sym.Term.sym_name Pos.pp sym.sym_pos)
-      |> String.concat "\n"
+    (* Fallback when the identifier map has no resolvable entry:
+       jump to the module file for a parsed require/open path;
+       otherwise, look up the token under the cursor in the in-scope
+       symbol table. This can resolve symbols in text not reached by
+       parsing (e.g. during editing or after a parse error). *)
+    let def_fallback () =
+      match RangeMap.find pt doc.module_path_map with
+      | Some (_, path) ->
+        let file = Library.(file_of_path path ^ lp_src_extension) in
+        mk_definfo file (Pos.file_start file)
+      | None ->
+        match token_at_pos doc ln pos with
+        | None ->
+          LIO.log_error "do_definition" "no symbol at point"; `Null
+        | Some tok ->
+          match Extra.StrMap.find_opt tok (Pure.get_symbols ss) with
+          | Some s -> definfo_of_sym s
+          | None ->
+            LIO.log_error "do_definition" "no symbol at point"; `Null
     in
-    LIO.log_error "symbol map" map_pp;
-
     let sym_info =
-      match StrMap.find_opt sym_target sym with
-      | None -> `Null
-      | Some s ->
-        match s.sym_pos with
-        | None -> `Null
-        | Some pos ->
-        (* A JSON with the path towards the definition of the term
-          and its position is returned
-          /!\ : extension is fixed, only works for .lp files *)
-          mk_definfo
-            Library.(file_of_path s.Term.sym_path ^ lp_src_extension) pos
+      match get_symbol pt doc.map with
+      | None -> def_fallback ()
+      | Some (qid, _) ->
+        LIO.log_error "do_definition" (snd qid);
+        match Pure.find_sym ss qid with
+         | Some s -> definfo_of_sym s
+         | None when fst qid = [] -> def_fallback ()
+         | None -> `Null
     in
     let msg = LSP.mk_reply ~id ~result:sym_info in
     LIO.send_json ofmt msg
 
 let hover_symInfo ofmt ~id params =
-
   let _, _, doc = grab_doc params in
   let ln, pos = get_textPosition params in
-
-  (* Positions sent by the client are one line late *)
   let pt = Range.make_point (ln + 1) pos in
-  LIO.log_error "searched point" (Range.point_to_string pt);
+  LIO.log_error "hover_symInfo" (Range.point_to_string pt);
 
-  (* The hovered token and its start/finish positions are stored *)
-  let sym_target, interval  =
-  match get_symbol pt doc.map with
-    | None ->
-      "No symbol found", (Range.make_interval pt pt)
-    (* VSCode highlights the token properly if the interval is extended to the
-       character next to it. This might be handled differently in other
-       editors in the future, but it is the most practical solution for
-       now. *)
-    | Some(token, range) ->
-      token, (Range.translate range 0 1)
+  let send_null () =
+    LIO.send_json ofmt (LSP.mk_reply ~id ~result:`Null)
   in
 
-  (* Some printing in the log *)
-  (* LIO.log_error "token map" (RangeMap.to_string snd doc.map);
-
-  LIO.log_error "hoverSymInfo" sym_target;
-  LIO.log_error "hoverSymInfo" (Range.interval_to_string interval); *)
-
   try
-    (* The information about the tokens is stored *)
-    let sym =
-      match doc.final with
-      | Some ss -> Pure.get_symbols ss
-      | None    -> raise (Error.fatal_no_pos("Root state is missing
-      probably because new_doc has raised exception")) in
+    let ss = match doc.final with
+      | Some ss -> ss
+      | None ->
+        raise (Error.fatal_no_pos "Final state is missing: the document \
+                                   was never successfully loaded") in
+    Pure.restore_time ss;
 
-    (* The start/finish positions are used to hover the full qualified term,
-      not just the token *)
-    let start = Range.interval_start interval
-    and finish = Range.interval_end interval in
+    match get_symbol pt doc.map with
+    | None -> send_null ()
+    | Some (qid, range) ->
+      match Pure.find_sym ss qid with
+      | None -> send_null ()
+      | Some sym_found ->
+        let sym_type = Format.asprintf "%a" Core.Print.sym_type sym_found in
+        let result = `Assoc [ "contents", `String sym_type
+                            ; "range", LSP.mk_range_of_interval range ] in
+        LIO.send_json ofmt (LSP.mk_reply ~id ~result)
+  with e ->
+    LIO.log_error "hover_symInfo" (Printexc.to_string e);
+    send_null ()
 
-    (* FIXME: types and typed conversion should take care of this *)
-    let sl, sc, fl, fc =
-      (Range.line start - 1),
-      (Range.column start - 1),
-      (Range.line finish - 1),
-      (Range.column finish - 1)
-    in
+let notify_fatal_error msg exn =
+  Lsp_io.notify_failure
+    (Printf.sprintf
+       "fatal error: %s\nuncaught exception: %s\nbacktrace:\n%s"
+       msg (Printexc.to_string exn) (Printexc.get_backtrace()))
 
-    let s = `Assoc["line", `Int sl; "character", `Int sc] in
-    let f = `Assoc["line", `Int fl; "character", `Int fc] in
-    let range = `Assoc["start", s; "end", f] in
-
-    let map_pp : string =
-      Extra.StrMap.bindings sym
-      |> List.map (fun (key, sym) ->
-          Format.asprintf "{%s} / %s: @[%a@]"
-            key sym.Term.sym_name Pos.pp sym.sym_pos)
-      |> String.concat "\n"
-    in
-    LIO.log_error "symbol map" map_pp;
-
-    let sym_found =
-      match StrMap.find_opt sym_target sym with
-      | None -> msg_fail "hover_SymInfo" "Sym not found"
-      | Some sym -> sym
-    in
-    let sym_type = Format.asprintf "%a" Core.Print.sym_type sym_found in
-    let result : J.t =
-      `Assoc [ "contents", `String sym_type; "range", range ] in
-    let msg = LSP.mk_reply ~id ~result in
-    LIO.send_json ofmt msg
-
-  with _ ->
-    let msg = LSP.mk_reply ~id ~result:`Null in
-    LIO.send_json ofmt msg
-
-let protect_dispatch p f x =
-  try f x
-  with
-  | exn ->
-    let bt = Printexc.get_backtrace () in
-    LIO.log_error ("[error] {"^p^"}") Printexc.(to_string exn);
-    LIO.log_error "[BT]" bt;
+(** [protect_dispatch fct_name fct params] runs function [fct] on parameters
+    [params] handling exceptions if any by notifying the user with appropriate
+    message and exception details. *)
+let protect_dispatch fct_name fct params =
+  try fct params
+  with exn ->
+    notify_fatal_error
+      (Printf.sprintf "function %s terminated unexpectedly" fct_name) exn;
     F.pp_print_flush !LIO.debug_fmt ()
 
 (* XXX: We could split requests and notifications but with the OCaml
-   theading model there is not a lot of difference yet; something to
+   threading model there is not a lot of difference yet; something to
    think for the future. *)
 let dispatch_message ofmt dict =
-  let id     = oint_field "id" dict in
+  (* The "id" member is kept verbatim (JSON-RPC ids may be numbers or
+     strings) and echoed back as-is in replies. *)
+  let id     = Option.get `Null (List.assoc_opt "id" dict) in
   let params = odict_field "params" dict in
   match string_field "method" dict with
   (* Requests *)
@@ -488,10 +546,12 @@ let dispatch_message ofmt dict =
       (do_symbols ofmt ~id) params
 
   | "textDocument/hover" ->
-    hover_symInfo ofmt ~id params
+    (try hover_symInfo ofmt ~id params
+     with _ -> LIO.send_json ofmt (LSP.mk_reply ~id ~result:`Null))
 
   | "textDocument/definition" ->
-    do_definition ofmt ~id params
+    (try do_definition ofmt ~id params
+     with _ -> LIO.send_json ofmt (LSP.mk_reply ~id ~result:`Null))
 
   | "proof/goals" ->
     do_goals ofmt ~id params
@@ -513,62 +573,66 @@ let dispatch_message ofmt dict =
     exit 0
 
   (* NOOPs *)
-  | "initialized"
-  | "workspace/didChangeWatchedModule" ->
+  | "initialized" ->
     ()
   | msg ->
-    LIO.log_error "no_handler" msg
+    (* Requests carry an id; notifications don't. For requests we must
+       reply with JSON-RPC MethodNotFound so the client doesn't wait
+       forever. Notifications get logged and dropped, matching the
+       spec's "no response" rule. *)
+    LIO.log_error "no_handler" msg;
+    if List.mem_assoc "id" dict then
+      LIO.send_json ofmt
+        (LSP.mk_error_reply ~id ~code:(-32601)
+           ~msg:("Method not found: " ^ msg))
 
 let process_input ofmt (com : J.t) =
   try dispatch_message ofmt (U.to_assoc com)
   with
   | U.Type_error (msg, obj) ->
     LIO.log_object msg obj
-  | exn ->
+  | Not_found ->
     let bt = Printexc.get_backtrace () in
+    LIO.log_error "process_input" "Document not found!";
     LIO.log_error "[BT]" bt;
-    LIO.log_error "process_input" (Printexc.to_string exn);
-    (*Send an "empty" answer with Null goals when exception occurs*)
-    let id     = oint_field "id" (U.to_assoc com) in
-    let goals = None in
-    let logs = "" in
-    let result = LSP.json_of_goals goals ~logs in
-    let msg = LSP.mk_reply ~id ~result in
-    LIO.send_json ofmt msg
+  | exn ->
+    notify_fatal_error "dispatch_message terminated unexpectedly" exn;
+    (* Send a null reply so the client doesn't hang. Requests carry an
+       "id" field; note that id 0 is a valid request id (Zed numbers
+       its first request 0), so key on the field's presence. *)
+    let dict = U.to_assoc com in
+    match List.assoc_opt "id" dict with
+    | Some id -> LIO.send_json ofmt (LSP.mk_reply ~id ~result:`Null)
+    | None -> ()
 
 let main std log_file =
-
   Printexc.record_backtrace true;
   LSP.std_protocol := std;
-
   let oc = F.std_formatter in
-
   let debug_oc = open_out_gen [Open_append;Open_creat] 511 log_file in
   LIO.debug_fmt := F.formatter_of_out_channel debug_oc;
-
   (* XXX: Capture better / per sentence. *)
-  (* let lp_oc = open_out "log-lp.txt" in *)
   let lp_fmt = F.formatter_of_buffer Lp_doc.lp_logger in
   Console.out_fmt := lp_fmt;
   Error.err_fmt := lp_fmt;
-  (* Console.verbose := 4; *)
-
+  (* Editors display the proof state themselves, so do not attach it to
+     tactic failures. *)
+  Handle.Proof.state_on_error := false;
   let rec loop () =
     let com = LIO.read_request stdin in
     LIO.log_object "read" com;
     process_input oc com;
     F.pp_print_flush lp_fmt ();
-    (* flush lp_oc ;*)
     loop ()
   in
   try loop ()
-  with exn ->
-    let bt = Printexc.get_backtrace () in
-    LIO.log_error "[fatal error]" Printexc.(to_string exn);
-    LIO.log_error "[BT]" bt;
+  with
+  | End_of_file ->
+    LIO.log_error "main" "Connection closed by client. Stoping the server"
+  | exn ->
+    notify_fatal_error "server crashed unexpectedly" exn;
     F.pp_print_flush !LIO.debug_fmt ();
     flush_all ();
-    (* close_out lp_oc; *)
     close_out debug_oc
 
 let default_log_file : string = "/tmp/lambdapi_lsp_log.txt"

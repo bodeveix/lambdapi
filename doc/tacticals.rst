@@ -3,6 +3,13 @@ Tacticals
 
 The BNF grammar of tactics is in `lambdapi.bnf <https://raw.githubusercontent.com/Deducteam/lambdapi/master/doc/lambdapi.bnf>`__.
 
+.. _all_hyps:
+
+``all_hyps``
+-------------
+
+``all_hyps`` takes as argument a term of type ``(Π [l] [a:U l], η a → T) → T`` (see the ``eval`` tactical). In a context with ``n`` assumptions ``x₁:A₁``, …, ``xₙ:Aₙ``, ``all_hyps t`` applies in sequence ``eval (t _ _ xₙ)``, …, ``eval(t _ _ x₁)``, ignoring failing calls, but fails if all ``eval``'s fail.
+
 .. _eval:
 
 ``eval``
@@ -12,34 +19,50 @@ The BNF grammar of tactics is in `lambdapi.bnf <https://raw.githubusercontent.co
 
 ::
 
+   builtin "String" ≔ …; // : TYPE
+   builtin "Level" ≔ …; // : TYPE, written L below
+   builtin "Univ" ≔ … // : L → TYPE, written U below
+   builtin "Type" ≔ … // : Π [l:L], U l → TYPE, written η below
+   builtin "Tactic" ≔ …; // : TYPE, written T below
    builtin "admit" ≔ …; // : T
-   builtin "and" ≔ …; // : T → T → T (stands for ";")
-   builtin "apply" ≔ …; // : Π [p], Prf p → T
-   builtin "assume" ≔ …; // : String → Π [a], (El a → T) → T
+   builtin "all_hyps" ≔ …; // : (Π [l] [a:U l], η a → T) → T
+   builtin "apply" ≔ …; // : Π [l] [a:U l], η a → T
+   builtin "assume" ≔ …; // : String → Π [l] [a:U l], (η a → T) → T
    builtin "assumption" ≔ …; // : T
-   builtin "apply" ≔ …; // : Π [p], Prf p → T
+   builtin "change" := …; // : Π [l] [a:U l], η a → T
+   builtin "compose" ≔ …; // : T → T → T (stands for ";")
    builtin "fail" ≔ …; // : T
-   builtin "first_hyp" ≔ …; // : (Π p, Prf p → T) → T
+   builtin "first_hyp" ≔ …; // : (Π [l] [a:U l], η a → T) → T
    builtin "focus" ≔ …; // : String -> T
-   builtin "generalize" ≔ …; // : Π [a], El a → T
-   builtin "have" ≔ …; // : String → Prop → T  
+   builtin "generalize" ≔ …; // : Π [l] [a:U l], η a → T
+   builtin "have" ≔ …; // : String → Π [l] [a:U l], η a → T  
    builtin "induction" ≔ …; // : T
    builtin "orelse" ≔ …; // : T → T → T
    builtin "print" ≔ …; // : String → T
    builtin "refine" ≔ …; // : String → T
    builtin "reflexivity" ≔ …; // : T
-   builtin "remove" ≔ …; // : Π [a], El a → T
+   builtin "remove" ≔ …; // : Π [l] [a:U l], η a → T
    builtin "repeat" ≔ …; // : T → T
-   builtin "rewrite" ≔ …; // : String → String → Π [p], Prf p → T
-   builtin "set" ≔ …; // : String → Π [a], El a → T
+   builtin "rewrite" ≔ …; // : String → String → Π [l] [a:U l], η a → T
+   builtin "set" ≔ …; // : String → Π [l] [a:U l], η a → T
    builtin "simplify" ≔ …; // : T
    builtin "simplify rule off" ≔ …; // : T
    builtin "solve" ≔ …; // : T
    builtin "symmetry" ≔ …; // : T
    builtin "try" ≔ …; // : T → T
    builtin "why3" ≔ …; // : T
+   builtin "with_goal" ≔ …; // Π [l], (U l → T) → T
 
-The tactics taking a string as argument need the ``"String"`` :ref:`builtin` to be set. The string argument of ``refine`` is parsed as a term, and thus can contain underscores. If the builtin ``"and"`` is mapped to some symbol, say ``&``, then ``& t u`` is interpreted as follows: the tactic ``t`` is applied and, in case of success, the tactic ``u`` is applied. All other symbols are interpreted by the corresponding tactics.
+ - The tactics taking a string as argument need the ``"String"`` :ref:`builtin` to be set.
+
+ - The string argument of ``refine`` is parsed as a term, and thus can contain underscores.
+
+ - ``compose t u`` applies ``t`` and, in case of success, it applies ``u``.
+
+ - ``with_goal [l] t`` calls the parameterized tactic ``t`` with current goal as parameter.
+
+ - All other symbols are interpreted by the corresponding tactics.
+
 
 An example of use is given in `Tactic.lp <https://github.com/Deducteam/lambdapi/blob/master/tests/OK/Tactic.lp>`__:
 
@@ -68,7 +91,7 @@ An example of use is given in `Tactic.lp <https://github.com/Deducteam/lambdapi/
 ``first_hyp``
 -------------
 
-``first_hyp`` takes as argument a term of type ``Π p, Prf p → T``. In a context with ``n`` assumptions ``x₁:Prf p₁``, …, ``xₙ:Prf pₙ``, ``first_hyp t``,  applies the tactic ``t pₙ xₙ``. If the goal is solved, then it stops. Otherwise, it tries with the next assumption, and so on, until one succeeds, or fails.
+``first_hyp`` takes as argument a term of type ``(Π [l] [a:U l], η a → T) → T`` (see ``eval``). In a context with ``n`` assumptions ``x₁:A₁``, …, ``xₙ:Aₙ``, ``first_hyp t``,  applies ``eval (t _ _ xₙ)``. If the goal is solved, then it stops. Otherwise, it tries with the next assumption, and so on, until one succeeds, or else it fails.
 
 .. _orelse:
 

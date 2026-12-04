@@ -1,149 +1,133 @@
 #!/bin/bash
+#
+# Usage: ./install.sh [EGLOT_V] [MATH_SYMB_V] [HIGHLIGHT_V]
+#
+set -euo pipefail
 
-set -e
-NAME="$1"
-VERSION="$2"
-BIN="$3"
-EGLOT_V="$4"
-MATH_SYMB_V="$5"
-HIGHLIGHT_V="$6"
+EGLOT_V="${1:-0}" # "0" to use the latest version. Default
+MATH_SYMB_V="${2:-0}" # "0" to use the latest version. Default
+HIGHLIGHT_V="${3:-0}" # "0" to use the latest version. Default
 
-# For instance, one can run the scrupt with ./installAndLaunch.sh lambdapi-mode 1.1.0 /snap/bin/emacs 1.5 1.3 20210318.2248 (Does not work because Eglot.V.1.5 is too old)
-# ./installAndLaunch.sh lambdapi-mode 1.1.0 /snap/bin/emacs 1.18 1.3 20210318.2248 Does not work because Eglot repo stoped using tags since 2012.
-# For using the latest commit of a library just use version 0. For instance : ./installAndLaunch.sh lambdapi-mode 1.1.0 /snap/bin/emacs 0 1.3 0
+EMACS=/snap/bin/emacs
+if [[ ! -x "$EMACS" ]]; then
+    echo "Install Emacs ..."
+    sudo snap install emacs --classic
+fi
 
-convertVersionToCommitDate() {
-  local input="$1"
-  local date_part=${input%%.*}
+ROOT="${ROOT:-$HOME}"
+ELPA="$ROOT/.emacs.d/elpa"
 
-  printf "%s-%s-%s %s:%s\n" \
-    "${date_part:0:4}" \
-    "${date_part:4:2}" \
-    "${date_part:6:2}"
+die() { echo "error: $*" >&2; exit 1; }
+
+emacs_batch() { HOME="$ROOT" "$EMACS" --batch "$@"; }
+
+# ---- git helpers ----
+
+clone() {
+    local url=$1
+    local name; name=$(basename "$url" .git)
+    local dir="$ELPA/$name"
+    if [[ -d "$dir/.git" ]]; then
+        echo "$name already cloned."
+    else
+        git clone --quiet "$url" "$dir"
+        echo "$name cloned to $dir."
+    fi
+    # In case the repo has been cloned but not all commits are there (for picking a particular version)
+    if [[ "$(git -C "$dir" rev-parse --is-shallow-repository)" == true ]]; then
+        git -C "$dir" fetch --quiet --unshallow --tags origin
+    # Otherwise, just fetch the tags
+    else
+        git -C "$dir" fetch --quiet --tags origin
+    fi
 }
 
+commit_of() {
+    local name=$1
+    local version=$2
+    local dir="$ELPA/$name"
+    if [[ "$version" == 0 ]]; then
+        # if version = 0, use the last commit in the master/main branch
+        git -C "$dir" rev-parse --verify --quiet "origin/HEAD^{commit}"
+    elif [[ "$version" =~ ^[0-9]{8}\.[0-9]{4}$ ]]; then
+        # if version is a date, use the last commit before this date.
+        # Make sure the has the exact format : MMDDYY.hhmm
+        local limit
+        limit=$(printf '%s-%s-%s %s:%s:59 +0000' \
+            "${version:0:4}" "${version:4:2}" "${version:6:2}" \
+            "${version:9:2}" "${version:11:2}")
+        git -C "$dir" rev-list -1 --before="$limit" origin/HEAD
+    else
+        # Otherwise, the version parameter is a tag
+        git -C "$dir" rev-parse --verify --quiet "$version^{commit}"
+    fi
+}
 
-echo "📦 Installation d'Emacs..."
-sudo snap install emacs --classic
+branch() {
+    local name=$1
+    local version=$2
+    local dir="$ELPA/$name"
+    local commit
+    commit=$(commit_of "$name" "$version") || true
+    [[ -n "$commit" ]] || die "$name: no commit found for version '$version'"
 
-echo "📁 Préparation du dossier de configuration Emacs..."
-mkdir -p ~/.emacs.d
+    git -C "$dir" checkout --quiet --force --detach "$commit"
 
-echo "📝 Écriture du fichier init.el avec straight.el et Eglot 1.17..."
-cat <<'EOF' > ~/.emacs.d/init.el
-(require 'package)
-(add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
-(setq package-check-signature nil)
-(add-to-list 'load-path (expand-file-name "~/.emacs.d/elpa/eglot/"))
-(require 'eglot)
-(add-to-list 'load-path (expand-file-name "~/.emacs.d/elpa/math-symbol-lists/"))
-(require 'math-symbol-lists)
-(add-to-list 'load-path (expand-file-name "~/.emacs.d/elpa/highlight/"))
-(require 'highlight)
-EOF
- echo "creating elpa folder"
- mkdir -p ~/.emacs.d/elpa/
+    local pkg_version
+    pkg_version=$(TZ=UTC git -C "$dir" log -1 --format=%cd \
+        --date=format-local:%Y%m%d.%H%M)
 
-echo "cloning dependencies repos"
-if [ ! -d ~/.emacs.d/elpa/eglot ]; then
-  if [[ ${EGLOT_V} == "0" ]]; then  # ignore branch
-    git clone --depth 1 https://github.com/joaotavora/eglot.git ~/.emacs.d/elpa/eglot
-    EGLOT_V="1.9"
-  else
-    git clone --depth 1 --branch ${EGLOT_V} https://github.com/joaotavora/eglot.git ~/.emacs.d/elpa/eglot
-  fi
-  echo "Eglot cloned to " ~/.emacs.d/elpa/eglot
-else
-  echo "Eglot is already cloned. Skipping"
-fi
-if [ ! -d ~/.emacs.d/elpa/math-symbol-lists ]; then
-  if [[ ${MATH_SYMB_V} == "0" ]]; then # ignore branch
-    git clone --depth 1 https://github.com/vspinu/math-symbol-lists.git ~/.emacs.d/elpa/math-symbol-lists
-    MATH_SYMB_V=1.2.1
-  else
-    git clone --depth 1 --branch v${MATH_SYMB_V} https://github.com/vspinu/math-symbol-lists.git ~/.emacs.d/elpa/math-symbol-lists
-  fi
-  echo "math-symbol-lists cloned to " ~/.emacs.d/elpa/math-symbol-lists
-else
-  echo "math-symbol-lists is already cloned. Skipping"
-fi
+    if [[ "$version" =~ ^[0-9]{8}\.[0-9]{4}$ && "$version" != "$pkg_version" ]]; then
+        echo "note: $name: No commit found at date $version," \
+             "will use $pkg_version instead" >&2
+    fi
 
-if [ ! -d ~/.emacs.d/elpa/highlight ]; then
-  commit_date=$(convertVersionToCommitDate ${HIGHLIGHT_V})
-  git clone https://github.com/emacsmirror/highlight.git ~/.emacs.d/elpa/highlight
-  echo "cheking out to ${commit_date}. If commit does not exist (i.e. 0) it is just ignored."
-  if [[ ${HIGHLIGHT_V} == "0" ]]; then # ignore branch
-    # git -C ~/.emacs.d/elpa/highlight checkout $(git -C ~/.emacs.d/elpa/highlight rev-list -n 1 --after="${commit_date}" master)
-    HIGHLIGHT_V=20250815.1830
-  else
-    git -C ~/.emacs.d/elpa/highlight checkout $(git -C ~/.emacs.d/elpa/highlight rev-list -n 1 --after="${commit_date}" master)
-  fi
-  echo "highlight cloned to " ~/.emacs.d/elpa/highlight
-else
-  echo "Highlight is already cloned. Skipping"
-fi
+    printf '(define-package "%s" "%s")\n' "$name" "$pkg_version" \
+        > "$dir/$name-pkg.el"
+    echo "$name -> ${commit:0:12} ($pkg_version)"
+}
 
-echo "updating version in Elpa"
-echo "(define-package \"highlight\" \"${HIGHLIGHT_V}\")" > ~/.emacs.d/elpa/highlight/highlight-pkg.el
-echo "(define-package \"eglot\" \"${EGLOT_V}\")" > ~/.emacs.d/elpa/eglot/eglot-pkg.el
-echo "(define-package \"math-symbol-lists\" \"${MATH_SYMB_V}\")" > ~/.emacs.d/elpa/math-symbol-lists/math-symbol-lists-pkg.el
+checkout() {
+    local url=$1
+    local version=$2
+    local name; name=$(basename "$url" .git)
+    clone "$url"
+    branch "$name" "$version"
+    touch "$ELPA/$name/$name-autoloads.el"
+}
 
-touch ~/.emacs.d/elpa/math-symbol-lists/math-symbol-lists-autoloads.el
-touch ~/.emacs.d/elpa/highlight/highlight-autoloads.el
+# ---- installation ----
 
-echo "🚀 Premier lancement d’Emacs pour déclencher l’installation..."
-# (package-refresh-contents)
-PATH="$BIN:$PATH" emacs \
-  -l ~/.emacs.d/init.el \
-  --eval "(package-install-file \"${NAME}-${VERSION}.tar\")" \
-  --batch \
-#   # --eval "(require-package 'math-symbol-lists)" \
-echo "🎉 Terminé ! Lance Emacs normalement pour commencer à coder avec Eglot 1.17."
+echo "Installing refactor, a dependency of Eglot, from ELPA..."
+emacs_batch --eval "(progn
+  (package-initialize)
+  (unless (package-installed-p 'refactor)
+    (package-refresh-contents)
+    (package-install 'refactor)))"
 
-# (use-package eglot)
-# (use-package math-symbol-lists)
-# (use-package highlight)
-# (require-package eglot)
-# (require-package math-symbol-lists)
-# (require-package highlight)
+checkout https://github.com/joaotavora/eglot.git "$EGLOT_V"
+checkout https://github.com/vspinu/math-symbol-lists.git "$MATH_SYMB_V"
+checkout https://github.com/emacsmirror/highlight.git "$HIGHLIGHT_V"
 
-# curl highilight and math-symbol-lists from https://elpa.gnu.org/packages/math-symbol-lists.html
-# extract with tar --lzip -xvf math-symbol-lists-1.1.tar.lz
-# or lzip -d math-symbol-lists-1.2.1.el.lz
+echo "Install lambdapi-mode ..."
+VERSION=$(sed -n '/^;; Version:/{s/^;; Version: *//p;q}' lambdapi-mode.el)
+TAR="lambdapi-mode-$VERSION.tar"
+[[ -f "$TAR" ]] || die "$TAR not found"
+# For some reason we need to add highlight and math-symbol-lists to load-path
+# but not Eglot and Refactor
+emacs_batch \
+    --eval "(require 'package)" \
+    --eval "(package-initialize)" \
+    --eval "(add-to-list 'load-path \"$ELPA/highlight\")" \
+    --eval "(add-to-list 'load-path \"$ELPA/math-symbol-lists\")" \
+    --eval "(progn (package-activate-all) (package-install-file \"$TAR\"))"
 
-# move to /home/abdelghani/.emacs.d/elpa/math-symbol-lists and /home/abdelghani/.emacs.d/elpa/highlight
-# echo ";; -*- no-byte-compile: t; lexical-binding: nil -*-
-#(define-package "highlight" "20210318.2248"
-#  "Highlighting commands."
-#  ()
-#  :url "https://www.emacswiki.org/emacs/download/highlight.el"
-#  :commit "28557cb8d99b96eb509aaec1334c7cdda162517f"
-#  :revdesc "28557cb8d99b"
-#  :keywords '("faces" "help" "local")
-#  :maintainers '(("Drew Adams (concat \"drew.adams\" \"oracle\" \".com\"" . "\"@\" ")))
-# " > elpa/highlight-20210318.2248/highlight-pkg.el
-# echo ";; -*- no-byte-compile: t; lexical-binding: nil -*-
-# (define-package "math-symbol-lists" "1.2.1"
-#   "Lists of Unicode math symbols and latex commands."
-#   ()
-#   :url "https://github.com/vspinu/math-symbol-lists"
-#   :commit "ac3eb053d3b576fcdd192b0ac6ad5090ea3a7079"
-#   :revdesc "ac3eb053d3b5"
-#   :keywords '("unicode" "symbols" "mathematics")
-#   :authors '(("Vitalie Spinu" . "spinuvit@gmail.com"))
-#   :maintainers '(("Vitalie Spinu" . "spinuvit@gmail.com")))
-# " > elpa/math-symbol-lists/math-symbol-lists-pkg.el
+echo "Versions installed:"
+emacs_batch --eval "(progn
+  (package-initialize)
+  (dolist (p '(eglot math-symbol-lists highlight))
+    (let ((d (cadr (assq p package-alist))))
+      (message \"  %s %s\" p
+               (and d (package-version-join (package-desc-version d)))))))"
 
-# REplace versions in *-pkg.el files
-
-
-# echo
-# PATH="$BIN:$PATH" emacs \
-#   --batch \
-#   -l ~/.emacs.d/init.el \
-#   --eval="(package-refresh-contents) "
-
-# echo "\
-# " >> ~/.emacs.d/init.el
-
-
+echo "🎉 Installation successful."

@@ -1,6 +1,20 @@
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/main.yml'
+      - 'lambdapi.opam'
+      - 'Makefile'
+      - 'dune-project'
+      - '**/dune'
+      - '**.ml'
+      - '**.mli'
+      - '**.mll'
+      - '**.mly'
+      - '**.dk'
+      - '**.lp'
+      - 'tests/lambdapi.pkg'
+      - 'tests/*.sh'
   push:
     paths:
       - '.github/workflows/main.yml'
@@ -15,7 +29,7 @@ on:
       - '**.dk'
       - '**.lp'
       - 'tests/lambdapi.pkg'
-      - '**/*.sh'
+      - 'tests/*.sh'
   workflow_dispatch:
 
 jobs:
@@ -23,11 +37,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ocaml-version: [5.5.0]
+        ocaml-version: [5.5.2]
+        dedukti-version: [2.7]
+        why3-version: [1.9.0]
+        alt-ergo-version: [2.6.2]
     runs-on: ubuntu-latest
     steps:
       - name: checking out lambdapi repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       # - name: recovering cached opam files
       #   uses: actions/cache@v4
       #   with:
@@ -39,13 +56,10 @@ jobs:
         uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ matrix.ocaml-version }}
-      - name: install dependencies
+      - name: install lambdapi dependencies
         run: |
-          #opam update
-          #opam upgrade
           opam pin add -n -k path lambdapi .
           opam install --deps-only -d -t lambdapi
-          #why3 config detect
       - name: build
         run: |
           eval $(opam env)
@@ -61,6 +75,7 @@ jobs:
       - name: make test_export_dk
         run: |
           eval $(opam env)
+          opam pin dedukti ${{ matrix.dedukti-version }}
           make test_export_dk
       - name: make test_export_lp
         run: |
@@ -69,8 +84,16 @@ jobs:
       - name: make test_export_raw_dk
         run: |
           eval $(opam env)
+          opam pin dedukti ${{ matrix.dedukti-version }}
           make test_export_raw_dk
       - name: make test_libs
         run: |
           eval $(opam env)
+          make test_libs
+      - name: make test_why3
+        run: |
+          eval $(opam env)
+          opam pin why3 ${{ matrix.why3-version }}
+          opam pin alt-ergo ${{ matrix.alt-ergo-version }}
+          why3 config detect
           make test_libs

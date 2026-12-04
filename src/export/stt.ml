@@ -8,6 +8,11 @@ open Core
 let log = Logger.make 'x' "xprt" "export"
 let log = log.pp
 
+let only_check_names = ref false
+
+module Qid = struct type t = Term.qident let compare = Stdlib.compare end
+module QidMap = Map.Make(Qid)
+
 (** Symbols necessary to encode STT. *)
 
 type builtin =
@@ -45,81 +50,73 @@ let _ = (* sanity check *)
     assert (index_of_name (name_of_index i) = Some i)
   done
 
-let builtin : Term.qident array =
-  let path = ["STTfa"] in
-  Array.init nb_builtins (fun i -> path, name_of_index i)
-
-let sym b = builtin.(index_of_builtin b)
-
 (** Set renaming map from file. *)
 
 let rmap = ref StrMap.empty
+let codom = ref StrSet.empty
+
+let add_renaming pos s1 s2 =
+  let f = function
+    | None -> Some s2
+    | Some s2' ->
+      fatal pos "\"%s\" renamed to both \"%s\" and \"%s\"" s1 s2' s2
+  in
+  if Logger.log_enabled() then log "rename %s into %s" s1 s2;
+  rmap := StrMap.update s1 f !rmap;
+  codom := StrSet.add s2 !codom
 
 let set_renaming : string -> unit = fun f ->
   let consume = function
-    | {elt=P_builtin(lean_id,{elt=([],lp_id);_});_} ->
-        if Logger.log_enabled() then log "rename %s into %s" lp_id lean_id;
-        rmap := StrMap.add lp_id lean_id !rmap
+    | {elt=P_builtin(string,{elt=(p,lp_id);pos=pos_id});pos} ->
+      if p = [] then add_renaming pos lp_id string
+      else fatal pos_id "Qualified identifier."
     | {pos;_} -> fatal pos "Invalid command."
   in
   Stream.iter consume (Parser.parse_file f)
 
 (** Set symbols whose declarations have to be erased. *)
 
-let erase = ref StrSet.empty
+let mapping = ref QidMap.empty
 
-module Qid = struct type t = Term.qident let compare = Stdlib.compare end
-module QidMap = Map.Make(Qid)
-
-let map_erased_qid = ref QidMap.empty
+let add_mapping qid string =
+  if Logger.log_enabled() then
+    log "map %a to \"%s\"" Pretty.qident qid string;
+  mapping := QidMap.add qid.elt string !mapping
 
 let set_mapping : string -> unit = fun f ->
   let consume = function
-    | {elt=P_builtin(lean_id,lp_qid);_} ->
-        if Logger.log_enabled() then
-          log "rename %a into %s" Pretty.qident lp_qid lean_id;
-        let id = snd lp_qid.elt in
-        if Logger.log_enabled() then log "erase %s" id;
-        erase := StrSet.add id !erase;
-        map_erased_qid :=
-          QidMap.add lp_qid.elt lean_id !map_erased_qid;
-        if fst lp_qid.elt = [] && id <> lean_id then
-          rmap := StrMap.add id lean_id !rmap
+    | {elt=P_builtin(string,lp_qid);_} -> add_mapping lp_qid string
     | {pos;_} -> fatal pos "Invalid command."
   in
   Stream.iter consume (Parser.parse_file f)
 
-(** Map from symbol name to number of type variables (>0). A symbol with no
-    entry is not polymorphic (arity =0). *)
+let current_mp = Stdlib.ref []
 
-let tvs_map : (int StrMap.t ref) = ref StrMap.empty
+let is_mapped id =
+  QidMap.mem ([],id) !mapping || QidMap.mem (!current_mp,id) !mapping
 
-let set_tvs_map (fname:string): unit =
-  let ic = open_in_bin fname in
-  tvs_map := StrMap.add "el" 1 (input_value ic);
-  close_in ic
+(** Set encoding map. *)
 
-(** Set encoding. *)
+let encoding = ref StrMap.empty
 
-let map_qid_builtin = ref QidMap.empty
+let add_encoding id b = encoding := StrMap.add id b !encoding
 
 let set_encoding : string -> unit = fun f ->
   let found = Array.make nb_builtins false in
   let consume = function
-    | {elt=P_builtin(n,lp_qid);pos} ->
-        begin match index_of_name n with
+    | {elt=P_builtin(n,({elt=(p,id);_} as lp_qid));pos} ->
+      begin
+        if p <> [] then
+          fatal lp_qid.pos "Qualified identifiers are not allowed here.";
+        match index_of_name n with
         | Some i ->
-            if Logger.log_enabled() then
-              log "builtin \"%s\" = %a" n Pretty.qident lp_qid;
-            builtin.(i) <- lp_qid.elt;
+            if Logger.log_enabled() then log "builtin \"%s\" = %s" n id;
             found.(i) <- true;
             let b = builtin_of_index i in
-            map_qid_builtin := QidMap.add lp_qid.elt b !map_qid_builtin;
-            if b = El || b = Prf then
-              (if Logger.log_enabled() then log "erase %s" (snd lp_qid.elt);
-               erase := StrSet.add (snd lp_qid.elt) !erase)
+            add_encoding id b;
+            add_mapping lp_qid n
         | None -> fatal pos "Unknown builtin."
-        end
+      end
     | {pos;_} -> fatal pos "Invalid command."
   in
   Stream.iter consume (Parser.parse_file f);
@@ -129,12 +126,24 @@ let set_encoding : string -> unit = fun f ->
         fatal None(*FIXME*) "Builtin %s undefined." (name_of_index i))
     found
 
+(** Map from symbol name to number of type variables (>0). A symbol with no
+    entry is not polymorphic (arity =0). *)
+
+let tvs_map : int StrMap.t ref = ref StrMap.empty
+
+let set_tvs_map (fname:string): unit =
+  let ic = open_in_bin fname in
+  tvs_map := input_value ic;
+  close_in ic
+
 (** Basic printing functions. We use Printf for efficiency reasons. *)
 
 let out = Printf.printf
 
 let char = output_char
+let newline oc = char oc '\n'
 let string = output_string
+let int oc i = string oc (string_of_int i)
 
 let prefix pre elt oc x = string oc pre; elt oc x
 let suffix elt suf oc x = elt oc x; string oc suf
@@ -144,14 +153,53 @@ let list elt sep oc xs =
   | [] -> ()
   | x::xs -> elt oc x; List.iter (prefix sep elt oc) xs
 
+
+(* parametrization by a theory class/record.
+   The translation is parametrized by a Lean type class or Rocq record having
+   one field per symbol of the theory, so that it is independent of an
+   alignment: a symbol is translated to the field of the class bearing its
+   name, never to an expression of some target library. The class is fixed
+   here because the translation is done once, while the alignments
+   instantiating it may change. *)
+
+(** The --parametrized option. **)
+let parametrized = ref false
+let theory_class = "HOLTheory"
+let default_class_var = "HOLT"
+let class_var = ref default_class_var
+
+(** Whether the additional argument should be explicit (like in Rocq)
+    or implicit (like in Lean, with type class inference) *)
+let implicit_class = ref true
+
+(** Adds an argument [T] of type [HOLTheory] to a symbol's p_sym_args. *)
+let add_class_param (args : p_params list) =
+  if !parametrized then
+    let pos =
+      match args with
+      | (Some ({elt=_;pos})::_,_,_)::_ -> pos
+      | _ -> None
+    in
+    ([Some{elt= !class_var;pos}],
+     Some{elt=P_Iden({elt=([],theory_class);pos},false);pos},
+     !implicit_class) :: args
+  else args
+
+(** [is_parametrized_sym id] tells whether [id] needs to be applied to
+    parameter [T] (only with option --parametrized). Exceptions are
+    mapped objects, free variables and [HOLTheory]. *)
+let is_parametrized_sym ctx ((path,name) as qid) =
+  !parametrized && qid <> ([],theory_class)
+  && not (path = [] && StrSet.mem name ctx)
+  && not (QidMap.mem qid !mapping)
+
 (** Translation of identifiers. *)
 
-let translate_ident : string -> string = fun s ->
-  try StrMap.find s !rmap with Not_found -> s
+let translate_ident {elt=s;_}: string =
+  try StrMap.find s !rmap
+  with Not_found -> if StrSet.mem s !codom then s^"__alt__" else s
 
-let raw_ident oc s = string oc (translate_ident s)
-
-let ident oc {elt;_} = raw_ident oc elt
+let ident oc id = string oc (translate_ident id)
 
 let param_id oc idopt =
   match idopt with
@@ -160,19 +208,46 @@ let param_id oc idopt =
 
 let param_ids = list param_id " "
 
-let raw_path = list string "."
+let path = list string "."
+let p_path oc p = path oc p.elt
 
-let path oc {elt;_} = raw_path oc elt
+let alias = Stdlib.ref StrMap.empty
 
-let qident oc {elt=(mp,s);_} =
+let rec raw_qident oc {elt=((mp,id) as qid);pos} =
   match mp with
-  | [] -> raw_ident oc s
-  | _::_ -> raw_path oc mp; char oc '.'; raw_ident oc s
+  | [] ->
+    begin match QidMap.find_opt (!current_mp,id) !mapping with
+      | None ->
+        begin match QidMap.find_opt ([],id) !mapping with
+          | None -> ident oc {elt=id;pos}
+          | Some s -> string oc s
+        end
+      | Some s -> string oc s
+    end
+  | [p] ->
+    begin match StrMap.find_opt p !alias with
+      | Some mp -> raw_qident oc {elt=(mp,id);pos}
+      | None ->
+        match QidMap.find_opt qid !mapping with
+        | None -> path oc mp; char oc '.'; ident oc {elt=id;pos}
+        | Some s -> string oc s
+    end
+  | _::mp ->
+    begin match QidMap.find_opt (mp,id) !mapping with
+    | None -> path oc mp; char oc '.'; ident oc {elt=id;pos}
+    | Some s -> string oc s
+    end
+
+(* [ctx] holds the free variable context required by [is_parametrized_sym]. *)
+let qident ctx oc b (qid : p_qident) =
+  if b then char oc '@'; raw_qident oc qid;
+  if is_parametrized_sym ctx qid.elt && (b || not !implicit_class) then
+    (char oc ' '; string oc !class_var)
 
 (** Translation of terms. *)
 
 let stt = Stdlib.ref false
-let use_implicits = Stdlib.ref false
+let use_implicits = Stdlib.ref true
 let use_notations = Stdlib.ref false
 
 (* redefinition of p_get_args ignoring P_Wrap's. *)
@@ -188,8 +263,17 @@ let app t default cases =
   let h, ts = p_get_args t in
   if !stt then
     match h.elt with
-    | P_Iden({elt;_},expl) ->
-        begin match QidMap.find_opt elt !map_qid_builtin with
+    | P_Iden({elt=(_,id);_},expl) ->
+        (* We assume that the encoding symbols in the file passed as argument
+           of --encoding are all unqualified, and that there is no
+           non-encoding symbol with the same name as an encoding symbol. In
+           this case, to determine whether a symbol a.b.c is an encoding
+           symbol, we can ignore its path a.b and only check whether c is an
+           encoding symbol. This allows to handle both the case where encoding
+           symbols are qualified (e.g. in Dedukti files) and the case where
+           they are unqualified (i.e. when the modules where they are defined
+           are open). *)
+        begin match StrMap.find_opt id !encoding with
         | None -> default h ts
         | Some builtin -> cases h ts expl builtin
         end

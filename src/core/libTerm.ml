@@ -147,25 +147,25 @@ let sym_to_var : var StrMap.t -> term -> term = fun map ->
   in fun t -> if StrMap.is_empty map then t else to_var t
 
 (** [eq_alpha a b] tests the equality modulo alpha of [a] and [b]. *)
-let rec eq_alpha a b =
-  match unfold a, unfold b with
-  | Vari x, Vari y -> Term.eq_vars x y
-  | Type, Type
-  | Kind, Kind -> true
-  | Symb s1, Symb s2 -> s1==s2
-  | Prod(a1,b1), Prod(a2,b2)
-  | Abst(a1,b1), Abst(a2,b2) ->
-      eq_alpha a1 a2 && let _,b1,b2 = Term.unbind2 b1 b2 in eq_alpha b1 b2
-  | Appl(a1,b1), Appl(a2,b2) -> eq_alpha a1 a2 && eq_alpha b1 b2
-  | Meta(m1,a1), Meta(m2,a2) -> m1 == m2 && Array.for_all2 eq_alpha a1 a2
-  | LLet(a1,t1,u1), LLet(a2,t2,u2) ->
-      eq_alpha a1 a2 && eq_alpha t1 t2
-      && let _,u1,u2 = Term.unbind2 u1 u2 in eq_alpha u1 u2
-  | Patt(Some i,_,ts), Patt(Some j,_,us) ->
-      i=j && Array.for_all2 eq_alpha ts us
-  | Patt(None,_,_), _ | _, Patt(None,_,_) -> assert false
-  | TRef _, _| _, TRef _ -> assert false
-  | _ -> false
+let eq_alpha =
+  let rec eq a b =
+    match unfold a, unfold b with
+    | Vari x, Vari y when Term.eq_vars x y -> ()
+    | Type, Type
+    | Kind, Kind -> ()
+    | Symb s1, Symb s2 when s1==s2 -> ()
+    | Prod(a1,b1), Prod(a2,b2)
+    | Abst(a1,b1), Abst(a2,b2) ->
+        eq a1 a2; let _,b1,b2 = Term.unbind2 b1 b2 in eq b1 b2
+    | Appl(a1,b1), Appl(a2,b2) -> eq a1 a2; eq b1 b2
+    | Meta(m1,a1), Meta(m2,a2) when m1 == m2 -> Array.iter2 eq a1 a2
+    | LLet(a1,t1,u1), LLet(a2,t2,u2) ->
+        eq a1 a2; eq t1 t2; let _,u1,u2 = Term.unbind2 u1 u2 in eq u1 u2
+    | Patt(Some i,_,ts), Patt(Some j,_,us) when i=j -> Array.iter2 eq ts us
+    | Patt(None,_,_), _ | _, Patt(None,_,_) -> assert false
+    | TRef _, _| _, TRef _ -> raise Exit
+    | _ -> raise Exit
+  in fun a b -> try eq a b; true with Exit -> false
 
 (** [fold id t a] returns term binder [b] with binder name [id] such that
     [subst b t ≡ a]. *)
@@ -205,12 +205,16 @@ let rec free_vars (t:term): VarSet.t =
         (fun t acc -> VarSet.union acc (free_vars t)) ts VarSet.empty
   | _ -> VarSet.empty
 
-(** [count_products norm a] returns the product arity of the term [a],
-    reducing codomains with [norm] if needed. *)
-let count_products : (ctxt -> term -> term) -> ctxt -> term -> int =
-  fun norm c ->
-  let rec count is_norm acc t =
-    match unfold t with
-    | Prod(_,b) -> count false (acc + 1) (subst b mk_Kind)
-    | _ -> if is_norm then acc else count true acc (norm c t)
-  in count false 0
+(** [count_products impl norm a] returns the product arity of the term [a],
+    not counting implicit arguments, reducing codomains with [norm] if
+    needed. *)
+let count_products :
+  ?impl:bool list  -> (ctxt -> term -> term) -> ctxt -> term -> int =
+  fun ?(impl=[]) norm c ->
+  let rec count is_norm impl acc t =
+    match unfold t, impl with
+    | Prod(_,b), [] -> count false [] (acc + 1) (subst b mk_Kind)
+    | Prod(_,b), true::impl -> count false impl acc (subst b mk_Kind)
+    | Prod(_,b), false::impl -> count false impl (acc + 1) (subst b mk_Kind)
+    | _ -> if is_norm then acc else count true impl acc (norm c t)
+  in count false impl 0

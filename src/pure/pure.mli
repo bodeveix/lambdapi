@@ -10,16 +10,31 @@ module Command : sig
   type t
   val equal : t -> t -> bool
   val get_pos : t -> Pos.popt
+  (** [get_ast c] returns the parser-level AST payload of command [c],
+      without its source location. so clients (LSP, MCP, …) can
+      pattern-match on declaration forms (e.g. to build outlines). *)
+  val get_ast_command : t -> Parsing.Syntax.p_command_aux
+  val keyword_pos : t -> Pos.popt
+  (** Position of the keyword introducing the command ("symbol", "rule",
+      "require", …), which is not always at its start: modifiers or
+      parameters may precede it. *)
   val print : t Base.pp [@@ocaml.toplevel_printer]
 end
 
 val rangemap : Command.t list -> Term.qident RangeMap.t
+
+(** [path_rangemap cmds] maps source ranges of module paths appearing in
+    [require]/[open] commands to the paths they denote. *)
+val path_rangemap : Command.t list -> Common.Path.t RangeMap.t
 
 (** Abstract representation of a tactic (proof item). *)
 module Tactic : sig
   type t
   val equal : t -> t -> bool
   val get_pos : t -> Pos.popt
+  val keyword_pos : t -> Pos.popt
+  (** Position of the keyword introducing the tactic, or of the whole
+      tactic when no single keyword does. *)
   val print : t Base.pp [@@ocaml.toplevel_printer]
 end
 
@@ -85,6 +100,17 @@ val end_proof : proof_state -> command_result
 (** [get_symbols st] returns all the symbols defined in the signature at state
     [st]. This can be used for displaying the type of symbols. *)
 val get_symbols : state -> Term.sym Extra.StrMap.t
+
+(** [find_sym st qid] returns the symbol denoted by [qid] in state [st].
+    Handles short names in scope, aliased module paths, and fully-qualified
+    identifiers. Returns [None] if no such symbol is accessible. *)
+val find_sym : state -> Term.qident -> Term.sym option
+
+(** [restore_time st] activates the timed state (loaded signatures, library
+    mappings, ...) captured when [st] was computed. LSP handlers must call
+    this before touching timed globals, otherwise they see whichever
+    document was opened most recently. *)
+val restore_time : state -> unit
 
 (** [set_initial_time ()] records the current imperative state as the rollback
     "time" for the [initial_state] function. This is only useful to initialise
