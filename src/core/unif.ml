@@ -63,7 +63,9 @@ let rec type_app : ctxt -> term -> term list -> term option = fun c a ts ->
   | _, [] -> Some a
   | Prod(_,b), t::ts -> type_app c (subst b t) ts
   | LLet(_,d,b), t::ts ->
-      assert (Eval.pure_eq_modulo c d t); type_app c (subst b d) ts
+      assert (Eval.pure_eq_modulo c d t);
+      (* We substitute [t] and not [d] to avoid an exponential blow-up. *)
+      type_app c (subst b t) ts
   | _ ->
       match Eval.whnf c a, ts with
       | Prod(_,b), t::ts -> type_app c (subst b t) ts

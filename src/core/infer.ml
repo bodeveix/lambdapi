@@ -168,7 +168,10 @@ and infer_aux : problem -> ctxt -> term -> term * term * bool =
               ref_esubst (i+1) (subst b ts.(i))
           | LLet(_,d,b) ->
               unif pb c ts.(i) d;
-              ref_esubst (i+1) (subst b d)
+              (* We substitute [ts.(i)] and not [d], although they are
+                 convertible, because replacing let-variables by their
+                 definitions may generate terms of exponential size. *)
+              ref_esubst (i+1) (subst b ts.(i))
           | _ ->
               (* Meta type must be a product of arity greater or equal
                  to the environment *)
