@@ -106,12 +106,23 @@ let hyps : idmap -> goal pp =
   | Typ gt -> hyps (env_elt idmap) ppf gt.goal_hyps
   | Unif (c,_,_) -> hyps (ctxt_elt idmap) ppf c
 
+(** [snf_beta_let t] computes the beta-normal form of [t] without unfolding
+    the lets that are among the head binders of [t]. *)
+let rec snf_beta_let : term -> term = fun t ->
+  match unfold t with
+  | Prod(a,b) -> mk_Prod(Eval.snf_beta a, binder snf_beta_let b)
+  | LLet(a,d,b) ->
+      mk_LLet(Eval.snf_beta a, Eval.snf_beta d, binder snf_beta_let b)
+  | _ -> Eval.snf_beta t
+
 (** [concl ppf g] prints on [ppf] the beta-normal form of the conclusion of
-    the goal [g]. *)
+    the goal [g]. The lets at the head of the conclusion are kept. *)
 let concl : idmap -> goal pp = fun idmap ppf g ->
   let term ppf t = term_in idmap ppf (Logger.no_logging Eval.snf_beta t) in
   match g with
-  | Typ gt -> out ppf "?%d: %a" gt.goal_meta.meta_key term gt.goal_type
+  | Typ gt ->
+      out ppf "?%d: %a" gt.goal_meta.meta_key (term_in idmap)
+        (Logger.no_logging snf_beta_let gt.goal_type)
   | Unif (_, t, u) -> out ppf "%a ≡ %a" term t term u
 
 (** [pp ppf g] prints on [ppf] the beta-normal form of the goal [g] with its

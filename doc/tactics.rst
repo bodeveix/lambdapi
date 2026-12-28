@@ -29,7 +29,8 @@ type of ``t``. For instance, if ``t`` is a term of type ``Π x₁:T₁, …,
 
 If the focused typing goal is of the form ``Π x₁ … xₙ,T``, then
 ``assume h₁ … hₙ`` replaces it by ``T`` with each ``xᵢ`` replaced by
-``hᵢ``.
+``hᵢ``. If ``xᵢ`` is bound by ``let xᵢ ≔ t in`` instead of ``Π xᵢ,``, then
+``hᵢ ≔ t`` is added in the context.
 
 .. _assumption:
 
@@ -68,6 +69,9 @@ particular point.
 If the focused goal is of the form ``x₁:A₁, …, xₙ:Aₙ, y₁:B₁, …, yₚ:Bₚ
 ⊢ ?₁ : U``, then ``generalize y₁`` transforms it into the new goal
 ``x₁:A₁, …, xₙ:Aₙ ⊢ ?₂ : Π y₁:B₁, …, Π yₚ:Bₚ, U``.
+
+If some ``yᵢ`` has a definition ``tᵢ`` (see :ref:`set`), then ``Π yᵢ:Bᵢ,``
+is replaced by ``let yᵢ:Bᵢ ≔ tᵢ in``.
 
 .. _have:
 

@@ -534,6 +534,44 @@ let handle (ss:Sig_state.t) (sym_pos:popt) (priv:bool)
     | _ -> tac_refine pos ss ps gt gs (new_problem())
              (scope (P.abst_list idopts P.wild))
   in
+  (* [has_let t] says if there is a let among the head binders of [t],
+     without reducing [t]. *)
+  let rec has_let t =
+    match unfold t with
+    | LLet _ -> true
+    | Prod(_,b) -> has_let (snd (unbind b))
+    | _ -> false
+  in
+  (* Variant of [assume] introducing the variables bound by a let as local
+     definitions, and keeping the other ones, instead of unfolding them. *)
+  let assume_let ids =
+    let p = new_problem() in
+    (* Returns the term instantiating the goal, the new goal, and the
+       identifiers that remain to be introduced. *)
+    let rec intro env ty ids =
+      match ids, unfold ty with
+      | id::ids, Prod(a,b) ->
+          let x = new_var id in
+          let t, g, ids =
+            intro (Env.add id x a None env) (subst b (mk_Vari x)) ids in
+          mk_Abst(a, bind_var x t), g, ids
+      | id::ids, LLet(a,d,b) ->
+          let x = new_var id in
+          let t, g, ids =
+            intro (Env.add id x a (Some d) env) (subst b (mk_Vari x)) ids in
+          subst (bind_var x t) d, g, ids
+      | _ ->
+          let m = LibMeta.fresh p (Env.to_prod env ty) (List.length env) in
+          let g = Typ {goal_meta=m; goal_hyps=env; goal_type=ty} in
+          mk_Meta(m, Env.to_terms env), g, ids
+    in
+    let t, g, ids = intro env gt.goal_type ids in
+    LibMeta.set p gt.goal_meta (bind_mvar (Env.vars env) t);
+    let ps = {ps with proof_goals = g::gs} in
+    if ids = [] then ps else
+      let idopts = List.map (fun id -> Some(Pos.make pos id)) ids in
+      handle ps (Pos.make pos (P_tac_assume idopts))
+  in
   (* Function for checking that an identifier is not already in use. *)
   let check id =
     if Env.mem id.elt env then fatal id.pos "Identifier already in use." in
@@ -607,7 +645,9 @@ let handle (ss:Sig_state.t) (sym_pos:popt) (priv:bool)
       List.iter (Option.iter check) idopts;
       (* Check that the given identifiers are pairwise distinct. *)
       Syntax.check_distinct_idopts idopts;
-      assume idopts
+      if has_let gt.goal_type
+      then assume_let (List.filter_map (Option.map (fun id -> id.elt)) idopts)
+      else assume idopts
   | P_tac_change pa ->
       let vname = "x" in
       let vabs = Pos.make pos vname in
@@ -629,8 +669,11 @@ let handle (ss:Sig_state.t) (sym_pos:popt) (priv:bool)
           let m = LibMeta.fresh p (Env.to_prod e1 q) (List.length e1) in
           let me1 = mk_Meta (m, Env.to_terms e1) in
           let t =
-            List.fold_left (fun t (_,(v,_,_)) -> mk_Appl(t, mk_Vari v))
-              me1 (x :: List.rev e2)
+            (* The variables with a definition are bound by a let in [q]: they
+               are not arguments of [me1]. *)
+            let app t (_,(v,_,d)) =
+              if d = None then mk_Appl(t, mk_Vari v) else t in
+            List.fold_left app me1 (x :: List.rev e2)
           in
           tac_refine pos ss ps gt gs p t
         with Not_found -> fatal idpos "Unknown hypothesis %a." uid id;
