@@ -426,7 +426,7 @@ let handle (ss:Sig_state.t) (sym_pos:popt) (priv:bool)
               ps, mk(P_tac_generalize(p_ident_of_var pos t))
             | T_generalize, _ -> assert false
             | T_have, [t1;_;_;t2] ->
-                let prf_sym = Builtin.get ss pos [] "P" in
+                let prf_sym = Builtin.get ss pos [] "Prf" in
                 let prf = p_term1 (mk_Symb prf_sym) in
                 let t2 = Pos.make pos (P_Appl(prf, p_term1 t2)) in
                 ps, mk(P_tac_have(Pos.make pos (string_of_term pos t1), t2))

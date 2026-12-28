@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Documentation on hover for tactics, command keywords and modifiers
 - Hover on `assume`-introduced local symbols shows their types.
 - Hover fallback to in-scope symbols in unchecked regions.
+- Tactic `#have`: use the builtin `"Prf"` instead of the unknown builtin `"P"`.
 
 ## 4.0.0 (2026-11-05)
 
