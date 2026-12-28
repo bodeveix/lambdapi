@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Errors in term substitution functions which were leading to some exponential behavior with many have's.
+- Exponential conversion time with nested let's.
 - Type of symbols associated to the builtin `"change"`.
 - Command `parse` now parses its files: it used to return without reading them, hence never reported syntax errors.
 - Documentation on hover for tactics, command keywords and modifiers

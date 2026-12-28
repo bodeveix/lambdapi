@@ -128,7 +128,12 @@ let eq_modulo : (config -> term -> term) -> config -> term -> term -> bool =
     | (a,b)::l ->
     if Logger.log_enabled () then log_conv "eq: %a ≡ %a" term a term b;
     if LibTerm.eq_alpha a b then eq cfg l else
-    let a = Config.unfold cfg a and b = Config.unfold cfg b in
+    let a' = Config.unfold cfg a and b' = Config.unfold cfg b in
+    (* If a variable has been unfolded, we test syntactic equality again.
+       Otherwise, comparing a term with a variable defined by this very term
+       may take exponential time when there are nested let's. *)
+    if (a' != a || b' != b) && LibTerm.eq_alpha a' b' then eq cfg l else
+    let a = a' and b = b' in
     match a, b with
     | LLet(_,t,u), _ ->
       let x,u = unbind u in
